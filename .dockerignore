@@ -1,0 +1,11 @@
+.git
+.github
+.pytest_cache
+.venv
+__pycache__
+*.pyc
+*.db
+.env
+.env.*
+config/llm.toml
+dataops_copilot_learning.egg-info

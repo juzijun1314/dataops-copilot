@@ -1,0 +1,49 @@
+name: quality
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: dataops_copilot
+          POSTGRES_USER: dataops
+          POSTGRES_PASSWORD: dataops
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dataops -d dataops_copilot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql+psycopg://dataops:dataops@localhost:5432/dataops_copilot
+      TEST_POSTGRES_URL: postgresql+psycopg://dataops:dataops@localhost:5432/dataops_copilot
+      LANGGRAPH_STRICT_MSGPACK: "true"
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -e '.[dev]'
+      - name: Apply database migrations
+        run: alembic upgrade head
+      - name: Lint
+        run: ruff check app tests alembic scripts
+      - name: Type check core modules
+        run: >-
+          mypy app/core app/clients app/security app/diagnostics
+          app/observability
+      - name: Test with coverage
+        run: >-
+          pytest --cov=app --cov-branch
+          --cov-report=term-missing --cov-report=xml

@@ -1,0 +1,29 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.py[cod]
+*.egg-info/
+
+# Local databases and generated reports
+*.db
+*.sqlite
+*.sqlite3
+.coverage
+coverage.xml
+htmlcov/
+
+# Local secrets. Keep the sanitized template in version control.
+.env
+.env.*
+!.env.example
+config/llm.toml
+
+# Editor and OS metadata
+.DS_Store
+.idea/
+.vscode/
+
+# Personal material that is not part of the application source.
+吉子逸的简历-agent开发-优化版.docx

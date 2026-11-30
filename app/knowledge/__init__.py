@@ -1,0 +1,2 @@
+"""Knowledge document product boundary."""
+

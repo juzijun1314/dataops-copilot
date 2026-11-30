@@ -1,0 +1,131 @@
+x-app-build: &app-build
+  context: .
+  args:
+    PYTHON_PACKAGE_INDEX: ${PYTHON_PACKAGE_INDEX:-https://pypi.tuna.tsinghua.edu.cn/simple}
+
+x-app-environment: &app-environment
+  DATABASE_URL: postgresql+psycopg://dataops:dataops@postgres:5432/dataops_copilot
+  CELERY_BROKER_URL: redis://redis:6379/0
+  DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+  DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+  DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
+  LOCAL_ACCESS_TOKEN: ${LOCAL_ACCESS_TOKEN:-local-demo-token}
+  EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+  EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+  EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+  LLM_CONFIG_PATH: /run/config/not-mounted.toml
+  OTEL_SERVICE_NAME: dataops-copilot
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
+  LANGGRAPH_STRICT_MSGPACK: "true"
+  MAX_ACTIVE_AGENT_RUNS_PER_ACTOR: "${MAX_ACTIVE_AGENT_RUNS_PER_ACTOR:-10}"
+
+x-app-dependencies: &app-dependencies
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+  migrate:
+    condition: service_completed_successfully
+
+services:
+  postgres:
+    # ParadeDB keeps PostgreSQL and pgvector, and adds the pg_search
+    # extension used by the BM25 lexical-retrieval channel.
+    image: paradedb/paradedb:0.26.6-pg16@sha256:c0f24b2e8d0bbb989006992b30956d904b2e121e5060452fb8da46e6fc79c5b4
+    environment:
+      POSTGRES_DB: dataops_copilot
+      POSTGRES_USER: dataops
+      POSTGRES_PASSWORD: dataops
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dataops -d dataops_copilot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.165.0@sha256:34b24b740c3c88d3467740e8642a397c13898ef76d7295c5425164c482ed1b73
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./config/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+
+  migrate:
+    build: *app-build
+    command: ["alembic", "upgrade", "head"]
+    environment: *app-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build: *app-build
+    command:
+      ["uvicorn", "app.api_app:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment: *app-environment
+    depends_on: *app-dependencies
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/docs')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    build: *app-build
+    command:
+      [
+        "celery",
+        "-A",
+        "app.tasks.production_app:app",
+        "worker",
+        "--loglevel=INFO",
+        "--queues=task-execution,task-events",
+        "--pool=solo",
+        "--concurrency=1",
+      ]
+    environment: *app-environment
+    depends_on: *app-dependencies
+
+  beat:
+    build: *app-build
+    command:
+      [
+        "celery",
+        "-A",
+        "app.tasks.beat_app:app",
+        "beat",
+        "--loglevel=INFO",
+        "--schedule=/tmp/celerybeat-schedule",
+      ]
+    environment: *app-environment
+    depends_on: *app-dependencies
+
+volumes:
+  postgres_data:
+  redis_data:
