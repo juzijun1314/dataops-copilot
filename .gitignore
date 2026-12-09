@@ -27,3 +27,12 @@ config/llm.toml
 
 # Personal material that is not part of the application source.
 吉子逸的简历-agent开发-优化版.docx
+
+# Local learning materials and personal notes
+/LEARNING_NOTES.md
+/INTERVIEW_AND_PRODUCTION_RAG.md
+/Agent开发面试备战手册*.md
+/面试八股*.md
+/技术栈.md
+/kafka-flink-learning/
+/tests/test_kafka_flink_learning.py

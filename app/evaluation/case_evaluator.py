@@ -32,6 +32,19 @@ class EvaluationStage(StrEnum):
     GROUNDEDNESS = "groundedness"
 
 
+class StageFailure(BaseModel):
+    stage: EvaluationStage
+    reason: str = Field(min_length=1)
+    primary: bool = False
+
+
+class FailureAttribution(BaseModel):
+    """Causal summary of a failed case, ordered from upstream to downstream."""
+
+    primary_stage: EvaluationStage
+    failures: list[StageFailure] = Field(min_length=1)
+
+
 class AgentCaseEvaluation(BaseModel):
     case_id: str = Field(min_length=1)
     intent: IntentEvaluation
@@ -41,6 +54,7 @@ class AgentCaseEvaluation(BaseModel):
     trajectory: TrajectoryEvaluation
     quality: AgentQualityEvaluation
     failed_stages: list[EvaluationStage]
+    failure_attribution: FailureAttribution | None = None
     passed: bool
 
     @model_validator(mode="before")
@@ -148,6 +162,15 @@ class AgentCaseEvaluator:
             trajectory=trajectory,
             quality=quality,
         )
+        failure_attribution = _attribute_failures(
+            failed_stages=failed_stages,
+            intent=intent,
+            tool_selection=tool_selection,
+            tool_arguments=tool_arguments,
+            evidence=evidence,
+            trajectory=trajectory,
+            quality=quality,
+        )
         return AgentCaseEvaluation(
             case_id=case.case_id,
             intent=intent,
@@ -157,6 +180,7 @@ class AgentCaseEvaluator:
             trajectory=trajectory,
             quality=quality,
             failed_stages=failed_stages,
+            failure_attribution=failure_attribution,
             passed=not failed_stages,
         )
 
@@ -190,8 +214,81 @@ def _failed_stages(
     return failed
 
 
+def _attribute_failures(
+    *,
+    failed_stages: list[EvaluationStage],
+    intent: IntentEvaluation,
+    tool_selection: ToolSelectionEvaluation,
+    tool_arguments: ToolArgumentEvaluation,
+    evidence: EvidenceEvaluation,
+    trajectory: TrajectoryEvaluation,
+    quality: AgentQualityEvaluation,
+) -> FailureAttribution | None:
+    if not failed_stages:
+        return None
+
+    reasons: dict[EvaluationStage, str] = {
+        EvaluationStage.INTENT: (
+            f"expected intent {intent.expected_intent}, got {intent.actual_intent}"
+        ),
+        EvaluationStage.TOOL_SELECTION: (
+            "missing tools=" + repr(tool_selection.missing_tools)
+            + ", unexpected tools=" + repr(tool_selection.unexpected_tools)
+            + ", forbidden calls=" + repr(tool_selection.forbidden_calls)
+        ),
+        EvaluationStage.TOOL_ARGUMENTS: (
+            "argument mismatches="
+            + repr(
+                [
+                    {
+                        "tool": mismatch.tool_name,
+                        "argument": mismatch.argument_name,
+                        "reason": mismatch.reason,
+                    }
+                    for mismatch in tool_arguments.mismatches
+                ]
+            )
+        ),
+        EvaluationStage.EVIDENCE: (
+            "missing evidence=" + repr(evidence.missing_chunk_ids)
+            + f", invalid items={evidence.invalid_item_count}"
+        ),
+        EvaluationStage.TRAJECTORY: (
+            f"order_matches={trajectory.order_matches}, "
+            f"first_divergence={trajectory.first_divergence_call_number}, "
+            f"exceeds_maximum={trajectory.exceeds_maximum_tool_calls}"
+        ),
+        EvaluationStage.ROOT_CAUSE: (
+            "root-cause judge score="
+            + str(quality.judgment.root_cause_correctness_score)
+        ),
+        EvaluationStage.ANSWER_CORRECTNESS: (
+            "answer-correctness judge score="
+            + str(quality.judgment.answer_correctness_score)
+        ),
+        EvaluationStage.GROUNDEDNESS: (
+            "groundedness judge score="
+            + str(quality.judgment.groundedness_score)
+        ),
+    }
+    primary_stage = failed_stages[0]
+    return FailureAttribution(
+        primary_stage=primary_stage,
+        failures=[
+            StageFailure(
+                stage=stage,
+                reason=reasons[stage],
+                primary=stage == primary_stage,
+            )
+            for stage in failed_stages
+        ],
+    )
+
+
 __all__ = [
     "AgentCaseEvaluation",
     "AgentCaseEvaluator",
     "EvaluationStage",
+    "FailureAttribution",
+    "StageFailure",
 ]

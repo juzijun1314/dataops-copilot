@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 from pydantic import BaseModel, Field
+from app.clients.llm_client import LLMToolCall
 
 from app.agents.tools import (
     RegisteredTool,
@@ -11,8 +12,22 @@ from app.agents.tools import (
     ToolNotFoundError,
     ToolNotAllowedError,
     ToolRegistry,
+    redact_sensitive,
 )
-from app.clients.llm_client import LLMToolCall
+
+
+def test_sensitive_fields_are_redacted_recursively() -> None:
+    assert redact_sensitive(
+        {
+            "task_id": "task-1",
+            "authorization": "Bearer secret",
+            "nested": {"api_key": "key", "safe": "value"},
+        }
+    ) == {
+        "task_id": "task-1",
+        "authorization": "[REDACTED]",
+        "nested": {"api_key": "[REDACTED]", "safe": "value"},
+    }
 
 
 class GetTaskStatusArguments(BaseModel):
@@ -75,12 +90,15 @@ def test_registry_validates_arguments_and_executes_handler() -> None:
 def test_registry_rejects_invalid_tool_arguments() -> None:
     registry = ToolRegistry([create_get_task_status_tool()])
 
-    with pytest.raises(ToolArgumentsError, match="get_task_status"):
+    with pytest.raises(ToolArgumentsError, match="get_task_status") as exc_info:
         run_async(
             registry.execute(
                 LLMToolCall(name="get_task_status", arguments={})
             )
         )
+
+    assert exc_info.value.details[0]["location"] == ["task_id"]
+    assert exc_info.value.details[0]["type"] == "missing"
 
 
 def test_registry_rejects_unregistered_tool() -> None:

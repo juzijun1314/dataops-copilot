@@ -1,9 +1,10 @@
 from datetime import timedelta
+import inspect
 
 from pydantic import BaseModel, Field
 
 from app.agents.tools import RegisteredTool, ToolExecutionContext
-from app.diagnostics.incidents import SyntheticIncidentCatalog
+from app.diagnostics.incidents import IncidentProvider
 from app.security.authorization import AuthorizationService
 from app.security.audit import (
     ToolAuditRecord,
@@ -37,20 +38,39 @@ class RetryTaskContextError(Exception):
 
 
 def make_diagnostic_tools(
-    catalog: SyntheticIncidentCatalog,
+    provider: IncidentProvider,
+    resource_authorization: AuthorizationService | None = None,
 ) -> list[RegisteredTool]:
-    async def get_task_status(arguments: BaseModel) -> dict:
+    async def load(task_id: str, context: ToolExecutionContext) -> object:
+        if resource_authorization is not None and context.user_id is not None:
+            allowed = await resource_authorization.is_allowed(
+                context.user_id,
+                f"task:read:{task_id}",
+            )
+            if not allowed:
+                allowed = await resource_authorization.is_allowed(
+                    context.user_id,
+                    "task:read",
+                )
+            if not allowed:
+                raise PermissionError("actor cannot read this task resource")
+        return await _maybe_await(provider.get(task_id))
+
+    async def get_task_status(
+        arguments: BaseModel,
+        context: ToolExecutionContext,
+    ) -> dict:
         parsed = TaskEvidenceArguments.model_validate(arguments)
-        incident = catalog.get(parsed.task_id)
+        incident = await load(parsed.task_id, context)
         return {
             "task_id": incident.task_id,
             "status": incident.status.value,
             "delay_minutes": incident.delay_minutes,
         }
 
-    async def get_dependencies(arguments: BaseModel) -> dict:
+    async def get_dependencies(arguments: BaseModel, context: ToolExecutionContext) -> dict:
         parsed = TaskEvidenceArguments.model_validate(arguments)
-        incident = catalog.get(parsed.task_id)
+        incident = await load(parsed.task_id, context)
         return {
             "task_id": incident.task_id,
             "dependencies": [
@@ -59,17 +79,17 @@ def make_diagnostic_tools(
             ],
         }
 
-    async def query_task_logs(arguments: BaseModel) -> dict:
+    async def query_task_logs(arguments: BaseModel, context: ToolExecutionContext) -> dict:
         parsed = TaskEvidenceArguments.model_validate(arguments)
-        incident = catalog.get(parsed.task_id)
+        incident = await load(parsed.task_id, context)
         return {
             "task_id": incident.task_id,
             "logs": [entry.model_dump(mode="json") for entry in incident.logs],
         }
 
-    async def query_resource_metrics(arguments: BaseModel) -> dict:
+    async def query_resource_metrics(arguments: BaseModel, context: ToolExecutionContext) -> dict:
         parsed = ResourceMetricsArguments.model_validate(arguments)
-        incident = catalog.get(parsed.task_id)
+        incident = await load(parsed.task_id, context)
         if not incident.resource_metrics:
             return {
                 "task_id": incident.task_id,
@@ -100,21 +120,21 @@ def make_diagnostic_tools(
             name="get_task_status",
             description="Get the current status and delay of a data task",
             arguments_model=TaskEvidenceArguments,
-            handler=get_task_status,
+            contextual_handler=get_task_status,
             retry_safe=True,
         ),
         RegisteredTool(
             name="get_dependencies",
             description="Get upstream task dependencies and their status",
             arguments_model=TaskEvidenceArguments,
-            handler=get_dependencies,
+            contextual_handler=get_dependencies,
             retry_safe=True,
         ),
         RegisteredTool(
             name="query_task_logs",
             description="Query recent runtime log evidence for a data task",
             arguments_model=TaskEvidenceArguments,
-            handler=query_task_logs,
+            contextual_handler=query_task_logs,
             retry_safe=True,
         ),
         RegisteredTool(
@@ -123,14 +143,14 @@ def make_diagnostic_tools(
                 "Query recent CPU, memory, input, and output throughput samples"
             ),
             arguments_model=ResourceMetricsArguments,
-            handler=query_resource_metrics,
+            contextual_handler=query_resource_metrics,
             retry_safe=True,
         ),
     ]
 
 
 def make_retry_task_tool(
-    catalog: SyntheticIncidentCatalog,
+    provider: IncidentProvider,
     authorization_service: AuthorizationService,
     audit_repository: ToolAuditRepository,
 ) -> RegisteredTool:
@@ -167,7 +187,9 @@ def make_retry_task_tool(
             )
         )
         try:
-            result = catalog.retry(parsed.task_id, context.operation_id)
+            result = await _maybe_await(
+                provider.retry(parsed.task_id, context.operation_id)
+            )
         except Exception as exc:
             audit_repository.finish(
                 context.operation_id,
@@ -188,6 +210,12 @@ def make_retry_task_tool(
         contextual_handler=retry_task,
         retry_safe=False,
     )
+
+
+async def _maybe_await(value):
+    if inspect.isawaitable(value):
+        return await value
+    return value
 
 
 __all__ = [

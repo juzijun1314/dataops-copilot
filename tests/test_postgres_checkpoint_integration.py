@@ -26,6 +26,7 @@ def test_checkpoint_survives_runtime_restart(monkeypatch) -> None:
     assert TEST_POSTGRES_URL is not None
     database_url = TEST_POSTGRES_URL
     thread_id = f"checkpoint-restart-{uuid4()}"
+    user_id = f"memory-user-{uuid4()}"
     request_messages: list[list[dict[str, object]]] = []
 
     first_runtime = PostgresCheckpointRuntime(database_url)
@@ -42,6 +43,7 @@ def test_checkpoint_survives_runtime_restart(monkeypatch) -> None:
             )
         )
         assert result.final_answer == "Persisted answer."
+        first_runtime.run(first_agent.save_memory(user_id, "preference", "concise"))
     finally:
         first_runtime.close()
 
@@ -54,6 +56,10 @@ def test_checkpoint_survives_runtime_restart(monkeypatch) -> None:
         history = second_runtime.run(second_agent.get_history(thread_id))
         assert history
         assert history[0].final_answer == "Persisted answer."
+        memories = second_runtime.run(second_agent.list_memories(user_id))
+        assert [(item.key, item.content) for item in memories] == [
+            ("preference", "concise")
+        ]
         continued = second_runtime.run(
             second_agent.continue_conversation(thread_id, "what did I say?")
         )
@@ -72,6 +78,7 @@ def test_checkpoint_survives_runtime_restart(monkeypatch) -> None:
         second_runtime.run(
             second_runtime.checkpointer.adelete_thread(thread_id)
         )
+        second_runtime.run(second_agent.delete_memory(user_id, "preference"))
     finally:
         second_runtime.close()
 
@@ -116,4 +123,5 @@ def _make_agent(
             ]
         ),
         checkpointer=runtime.checkpointer,
+        store=runtime.store,
     )

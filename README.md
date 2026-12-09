@@ -92,11 +92,17 @@ variables. Important production values include:
 - `DATABASE_URL`
 - `CELERY_BROKER_URL`
 - `DEEPSEEK_API_KEY`
-- `LOCAL_ACCESS_TOKEN`
+- `LOCAL_ACCESS_TOKEN` for local development only
+- `AUTH_JWKS_URL`, `AUTH_ISSUER`, and `AUTH_AUDIENCE` for production JWT auth
+- `TASK_RETRY_ALLOWED_ACTOR_IDS` for the fail-closed retry-tool allowlist
 - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
 - `TEST_POSTGRES_URL` for integration tests only
 
 Do not commit real API keys or access tokens.
+
+Set `APP_ENV=production` in production. Startup then fails closed unless the
+API has complete JWT/JWKS configuration and PostgreSQL, and the worker has
+PostgreSQL plus a configured model API key.
 
 ## Known boundaries
 

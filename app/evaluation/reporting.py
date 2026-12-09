@@ -28,6 +28,7 @@ class EvaluationRunReport(BaseModel):
     pass_rate_on_evaluated: float | None = Field(default=None, ge=0.0, le=1.0)
     strict_pass_rate: float = Field(ge=0.0, le=1.0)
     failed_stage_counts: dict[str, int]
+    primary_failure_stage_counts: dict[str, int]
     total_agent_tokens: int = Field(ge=0)
     average_agent_tokens: float | None = Field(default=None, ge=0)
     agent_usage_sample_count: int = Field(ge=0)
@@ -95,6 +96,11 @@ class EvaluationRunReportService:
             for result in results
             for stage in result.evaluation.failed_stages
         )
+        primary_failure_stages = Counter(
+            attribution.primary_stage.value
+            for result in results
+            if (attribution := result.evaluation.failure_attribution) is not None
+        )
         total_agent_tokens = sum(
             result.agent_result.total_tokens for result in results
         )
@@ -159,6 +165,9 @@ class EvaluationRunReportService:
             pass_rate_on_evaluated=(passed / evaluated if evaluated else None),
             strict_pass_rate=passed / total,
             failed_stage_counts=dict(sorted(failed_stages.items())),
+            primary_failure_stage_counts=dict(
+                sorted(primary_failure_stages.items())
+            ),
             total_agent_tokens=total_agent_tokens,
             average_agent_tokens=(
                 total_agent_tokens / evaluated if evaluated else None

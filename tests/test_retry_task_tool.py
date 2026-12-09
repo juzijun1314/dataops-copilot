@@ -1,16 +1,107 @@
 import asyncio
+import json
+from uuid import uuid4
 
+import httpx
 import pytest
 
+from app.agents.langgraph_agent import LangGraphAgentPausedResult, LangGraphToolAgent
 from app.agents.tools import ToolExecutionContext, ToolExecutionError, ToolRegistry
 from app.clients.llm_client import LLMToolCall
+from app.clients.llm_client import LLMClient
 from app.diagnostics.incidents import build_default_incident_catalog
 from app.diagnostics.tools import (
     RetryTaskAuthorizationError,
     make_retry_task_tool,
 )
-from app.security.authorization import InMemoryAuthorizationService
+from app.security.authorization import (
+    AllowlistedAuthorizationService,
+    InMemoryAuthorizationService,
+)
 from app.security.audit import InMemoryToolAuditRepository, ToolAuditStatus
+from app.observability.models import TraceContext
+
+
+def test_allowlisted_authorization_is_fail_closed() -> None:
+    authorization = AllowlistedAuthorizationService(
+        {"task:retry": {"allowed-user"}}
+    )
+
+    assert asyncio.run(
+        authorization.is_allowed("allowed-user", "task:retry")
+    ) is True
+    assert asyncio.run(
+        authorization.is_allowed("other-user", "task:retry")
+    ) is False
+
+
+def test_agent_retry_requires_approval_and_persists_audit() -> None:
+    calls = 0
+
+    def model_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content)
+        if calls == 1:
+            assert body["messages"][-1]["content"] == "Retry daily-revenue"
+            decision = {
+                "tool_call": {
+                    "name": "retry_task",
+                    "arguments": {"task_id": "daily-revenue"},
+                }
+            }
+        else:
+            decision = {"final_answer": "The retry was queued."}
+        return httpx.Response(200, json={"decision": decision})
+
+    authorization = InMemoryAuthorizationService()
+    authorization.grant("operator-1", "task:retry")
+    audit_repository = InMemoryToolAuditRepository()
+    agent = LangGraphToolAgent(
+        llm_client=LLMClient(
+            base_url="https://llm.example.test",
+            model="test-model",
+            transport=httpx.MockTransport(model_handler),
+        ),
+        tool_registry=ToolRegistry(
+            [
+                make_retry_task_tool(
+                    build_default_incident_catalog(),
+                    authorization,
+                    audit_repository,
+                )
+            ]
+        ),
+        approval_required_tools={"retry_task"},
+    )
+    trace_context = TraceContext(trace_id=uuid4().hex, attempt_id=uuid4())
+
+    paused = asyncio.run(
+        agent.run(
+            "Retry daily-revenue",
+            user_id="operator-1",
+            trace_context=trace_context,
+        )
+    )
+    assert isinstance(paused, LangGraphAgentPausedResult)
+    assert paused.approval_request.tool_name == "retry_task"
+    assert audit_repository._records == {}
+
+    result = asyncio.run(
+        agent.resume(
+            paused.thread_id,
+            approved=True,
+            trace_context=trace_context,
+        )
+    )
+
+    assert result.final_answer == "The retry was queued."
+    audit = next(iter(audit_repository._records.values()))
+    assert audit.status is ToolAuditStatus.SUCCEEDED
+    assert audit.actor_id == "operator-1"
+    assert asyncio.run(
+        authorization.is_allowed("allowed-user", "task:delete")
+    ) is False
 
 
 def execute_retry(

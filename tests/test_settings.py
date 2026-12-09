@@ -6,7 +6,10 @@ from app.core.settings import (
     DEFAULT_POSTGRES_DATABASE_URL,
     Settings,
     load_settings,
+    validate_api_startup,
+    validate_worker_startup,
 )
+import pytest
 
 
 def test_load_settings_uses_defaults(monkeypatch) -> None:
@@ -34,6 +37,7 @@ def test_load_settings_reads_environment(monkeypatch) -> None:
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
         "http://collector:4318/v1/traces",
     )
+    monkeypatch.setenv("TASK_RETRY_ALLOWED_ACTOR_IDS", "alice, bob ,")
 
     settings = load_settings()
 
@@ -44,6 +48,7 @@ def test_load_settings_reads_environment(monkeypatch) -> None:
     assert settings.otel_exporter_otlp_traces_endpoint == (
         "http://collector:4318/v1/traces"
     )
+    assert settings.task_retry_allowed_actor_ids == frozenset({"alice", "bob"})
 
 
 def test_postgres_database_url_uses_psycopg_driver() -> None:
@@ -60,3 +65,40 @@ def test_create_app_uses_settings_title() -> None:
     )
 
     assert app.title == "Configured API"
+
+
+def test_production_startup_validation_is_fail_closed() -> None:
+    settings = Settings(app_environment="production", database_url="sqlite://")
+
+    with pytest.raises(RuntimeError, match="JWT/JWKS"):
+        validate_api_startup(settings)
+    with pytest.raises(RuntimeError, match="DEEPSEEK_API_KEY"):
+        validate_worker_startup(settings)
+
+
+def test_production_startup_accepts_complete_external_configuration() -> None:
+    settings = Settings(
+        app_environment="production",
+        database_url="postgresql+psycopg://user:pass@db/app",
+        deepseek_api_key="configured",
+        operational_data_base_url="https://ops.example.test",
+        operational_data_api_key="configured-ops-key",
+        auth_jwks_url="https://issuer.example.test/jwks.json",
+        auth_issuer="https://issuer.example.test",
+        auth_audience="dataops-api",
+    )
+
+    validate_api_startup(settings)
+    validate_worker_startup(settings)
+
+
+def test_production_worker_requires_operational_data_api_key() -> None:
+    settings = Settings(
+        app_environment="production",
+        database_url="postgresql+psycopg://user:pass@db/app",
+        deepseek_api_key="configured",
+        operational_data_base_url="https://ops.example.test",
+    )
+
+    with pytest.raises(RuntimeError, match="OPERATIONAL_DATA_API_KEY"):
+        validate_worker_startup(settings)

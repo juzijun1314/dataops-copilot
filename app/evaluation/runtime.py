@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -11,6 +11,9 @@ from app.clients.llm_client import LLMClient
 from app.evaluation.case_evaluator import AgentCaseEvaluator
 from app.evaluation.runs import EvaluationRunRepository
 from app.observability.tracing import Tracer
+
+
+RuntimeValue = TypeVar("RuntimeValue")
 
 
 class EvaluationRuntimeVersionNotFoundError(Exception):
@@ -94,12 +97,17 @@ class VersionedEvaluationRuntimeFactory:
                 tracer=self._tracer,
                 system_prompt=prompt,
                 intent_classifier=StructuredIntentClassifier(model_client),
+                enforce_evidence_gate=True,
             ),
             evaluator=evaluator,
         )
 
     @staticmethod
-    def _required(catalog: dict[str, object], kind: str, version: str):
+    def _required(
+        catalog: dict[str, RuntimeValue],
+        kind: str,
+        version: str,
+    ) -> RuntimeValue:
         value = catalog.get(version)
         if value is None:
             raise EvaluationRuntimeVersionNotFoundError(kind, version)

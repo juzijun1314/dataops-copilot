@@ -1,4 +1,5 @@
 import json
+import asyncio
 from urllib.parse import urlparse
 from typing import Any, Generic, Literal, TypeVar
 
@@ -119,9 +120,17 @@ class LLMClient:
         transport: httpx.AsyncBaseTransport | None = None,
         api_key: str | None = None,
         tracer: Tracer | None = None,
+        max_retries: int = 2,
+        retry_backoff_seconds: float = 0.5,
     ) -> None:
         self._model = model
         self._tracer = tracer
+        if max_retries < 0:
+            raise ValueError("max_retries must not be negative")
+        if retry_backoff_seconds < 0:
+            raise ValueError("retry_backoff_seconds must not be negative")
+        self._max_retries = max_retries
+        self._retry_backoff_seconds = retry_backoff_seconds
         self._json_client = ExternalJsonClient(
             base_url=base_url,
             timeout_seconds=timeout_seconds,
@@ -255,30 +264,44 @@ class LLMClient:
         self,
         request_body: dict[str, Any],
     ) -> dict[str, Any]:
-        try:
-            data = await self._json_client.post_json_object(
-                "/chat/completions",
-                request_body,
-            )
-            return self._normalize_openai_response(data)
-        except ExternalServiceError as exc:
-            if exc.status_code == 429:
-                raise LLMRateLimitError(
-                    str(exc),
-                    retry_after_seconds=exc.retry_after_seconds,
-                ) from exc
-            if exc.status_code in {502, 503, 504}:
-                raise LLMServiceUnavailableError(
-                    str(exc),
-                    status_code=exc.status_code,
-                    retry_after_seconds=exc.retry_after_seconds,
-                ) from exc
-            if exc.retryable:
-                raise LLMTransportError(
-                    str(exc),
-                    status_code=None,
-                ) from exc
-            raise LLMClientError(str(exc), status_code=exc.status_code) from exc
+        last_error: ExternalServiceError | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                data = await self._json_client.post_json_object(
+                    "/chat/completions",
+                    request_body,
+                )
+                return self._normalize_openai_response(data)
+            except ExternalServiceError as exc:
+                last_error = exc
+                if exc.retryable and attempt < self._max_retries:
+                    delay = exc.retry_after_seconds
+                    if delay is None:
+                        delay = self._retry_backoff_seconds * (2**attempt)
+                    await asyncio.sleep(delay)
+                    continue
+                break
+        if last_error is None:
+            raise LLMClientError("Model request failed without an error detail")
+        if last_error.status_code == 429:
+            raise LLMRateLimitError(
+                str(last_error),
+                retry_after_seconds=last_error.retry_after_seconds,
+            ) from last_error
+        if last_error.status_code in {502, 503, 504}:
+            raise LLMServiceUnavailableError(
+                str(last_error),
+                status_code=last_error.status_code,
+                retry_after_seconds=last_error.retry_after_seconds,
+            ) from last_error
+        if last_error.retryable:
+            raise LLMTransportError(
+                str(last_error),
+                status_code=None,
+            ) from last_error
+        raise LLMClientError(
+            str(last_error), status_code=last_error.status_code
+        ) from last_error
 
     def _normalize_openai_response(self, data: dict[str, Any]) -> dict[str, Any]:
         """Normalize OpenAI-compatible DeepSeek responses for this client."""

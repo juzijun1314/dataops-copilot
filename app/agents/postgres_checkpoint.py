@@ -2,6 +2,7 @@ from collections.abc import Coroutine
 from typing import Any, TypeVar
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.store.postgres.aio import AsyncPostgresStore
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -29,7 +30,12 @@ class PostgresCheckpointRuntime:
         self._runner = AsyncioThreadRunner()
         self._closed = False
         try:
-            self._pool, self._lock_pool, self.checkpointer = self._runner.run(
+            (
+                self._pool,
+                self._lock_pool,
+                self.checkpointer,
+                self.store,
+            ) = self._runner.run(
                 self._open(
                     _to_psycopg_url(database_url),
                     min_pool_size,
@@ -64,6 +70,7 @@ class PostgresCheckpointRuntime:
         AsyncConnectionPool,
         AsyncConnectionPool,
         AsyncPostgresSaver,
+        AsyncPostgresStore,
     ]:
         pool = AsyncConnectionPool(
             conninfo=conninfo,
@@ -92,11 +99,13 @@ class PostgresCheckpointRuntime:
             await lock_pool.open(wait=True)
             checkpointer = AsyncPostgresSaver(pool)
             await checkpointer.setup()
+            store = AsyncPostgresStore(pool)
+            await store.setup()
         except BaseException:
             await lock_pool.close()
             await pool.close()
             raise
-        return pool, lock_pool, checkpointer
+        return pool, lock_pool, checkpointer, store
 
 
 def _to_psycopg_url(database_url: str) -> str:

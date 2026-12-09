@@ -160,6 +160,31 @@ class RepeatedToolCall(BaseModel):
     repeated_call_number: int = Field(ge=1)
 
 
+class TrajectoryEvidenceReference(BaseModel):
+    event_sequence: int = Field(ge=1)
+    tool_name: str = Field(min_length=1)
+    output_preview: str
+    truncated: bool = False
+
+
+class TrajectoryStepDiagnosis(BaseModel):
+    call_number: int = Field(ge=1)
+    expected_tool: str | None = None
+    actual_tool: str | None = None
+    actual_arguments: dict[str, Any] | None = None
+    status: Literal["passed", "failed"]
+    failure_type: Literal[
+        "missing_call",
+        "unexpected_call",
+        "wrong_tool",
+        "argument_mismatch",
+    ] | None = None
+    reason: str = Field(min_length=1)
+    supporting_evidence: list[TrajectoryEvidenceReference] = Field(
+        default_factory=list
+    )
+
+
 class TrajectoryEvaluation(BaseModel):
     case_id: str = Field(min_length=1)
     expected_tool_sequence: list[str]
@@ -169,6 +194,7 @@ class TrajectoryEvaluation(BaseModel):
     maximum_tool_calls: int | None = Field(default=None, ge=0)
     exceeds_maximum_tool_calls: bool
     repeated_calls: list[RepeatedToolCall]
+    step_diagnoses: list[TrajectoryStepDiagnosis] = Field(default_factory=list)
     passed: bool
 
 
@@ -183,5 +209,7 @@ __all__ = [
     "ToolArgumentEvaluation",
     "ToolArgumentMismatch",
     "ToolSelectionEvaluation",
+    "TrajectoryEvidenceReference",
     "TrajectoryEvaluation",
+    "TrajectoryStepDiagnosis",
 ]

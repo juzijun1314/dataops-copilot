@@ -21,4 +21,21 @@ class InMemoryAuthorizationService:
         return permission in self._permissions.get(actor_id, set())
 
 
-__all__ = ["AuthorizationService", "InMemoryAuthorizationService"]
+class AllowlistedAuthorizationService:
+    """Fail-closed production policy backed by an explicit actor allowlist."""
+
+    def __init__(self, actors_by_permission: dict[str, set[str]]) -> None:
+        self._actors_by_permission = {
+            permission: frozenset(actors)
+            for permission, actors in actors_by_permission.items()
+        }
+
+    async def is_allowed(self, actor_id: str, permission: str) -> bool:
+        return actor_id in self._actors_by_permission.get(permission, frozenset())
+
+
+__all__ = [
+    "AllowlistedAuthorizationService",
+    "AuthorizationService",
+    "InMemoryAuthorizationService",
+]

@@ -12,6 +12,11 @@ from app.agents.langgraph_agent import (
     LangGraphAgentRunResult,
     LangGraphToolAgent,
 )
+from app.agents.intent import (
+    AgentIntent,
+    IntentClassificationResult,
+    IntentDecision,
+)
 from app.agents.loop import AgentEventKind, AgentRunFailedError
 from app.agents.tools import (
     RegisteredTool,
@@ -29,6 +34,16 @@ class GetTaskStatusArguments(BaseModel):
 
 def run_async(coro):
     return asyncio.run(coro)
+
+
+class StaticIntentClassifier:
+    def __init__(self, intent: AgentIntent) -> None:
+        self.intent = intent
+
+    async def classify(self, user_input, trace_context=None):
+        return IntentClassificationResult(
+            decision=IntentDecision(intent=self.intent, confidence=1.0)
+        )
 
 
 def test_langgraph_agent_routes_model_to_tool_and_back() -> None:
@@ -52,6 +67,19 @@ def test_langgraph_agent_routes_model_to_tool_and_back() -> None:
             )
 
         assert any(message["role"] == "tool" for message in body["messages"])
+        state_message = next(
+            message
+            for message in body["messages"]
+            if message["role"] == "system"
+            and message["content"].startswith(
+                "Current structured working state"
+            )
+        )
+        working_state = json.loads(state_message["content"].split("\n", 1)[1])
+        assert working_state["goal"] == "Why did task-123 fail?"
+        assert working_state["completed_actions"] == ["get_task_status"]
+        assert "get_task_status.status=FAILED" in working_state["confirmed_facts"]
+        assert working_state["evidence"][0]["tool_name"] == "get_task_status"
         return httpx.Response(
             200,
             json={"decision": {"final_answer": "Task failed."}},
@@ -111,6 +139,9 @@ def test_langgraph_agent_routes_model_to_tool_and_back() -> None:
     assert latest_state["current_step"] == 2
     assert latest_state["trace_context"].trace_id == trace_context.trace_id
     assert latest_state["trace_context"].attempt_id == trace_context.attempt_id
+    assert result.working_state.completed_actions == ["get_task_status"]
+    assert result.working_state.pending_actions == []
+    assert result.working_state.evidence[0].truncated is False
     assert len(span_repository.spans) == 6
     agent_span = next(
         span for span in span_repository.spans if span.name == "agent.run"
@@ -789,15 +820,11 @@ def test_langgraph_agent_recovers_from_non_retryable_tool_failure() -> None:
             for message in reversed(body["messages"])
             if message["role"] == "tool"
         )
-        assert json.loads(tool_message["content"]) == {
-            "data": {
-                "ok": False,
-                "error": "The requested resource or evidence is unavailable.",
-                "recoverable": True,
-            },
-            "truncated": False,
-            "untrusted_data": True,
-        }
+        error_output = json.loads(tool_message["content"])["data"]
+        assert error_output["ok"] is False
+        assert error_output["error"]["code"] == "EXECUTION_FAILED"
+        assert error_output["error"]["model_recoverable"] is True
+        assert error_output["error"]["retryable"] is False
         return httpx.Response(
             200,
             json={
@@ -854,3 +881,337 @@ def test_langgraph_agent_recovers_from_non_retryable_tool_failure() -> None:
     )
     assert tool_span.status is SpanStatus.SUCCESS
     assert tool_span.attributes["tool.outcome"] == "recovered_error"
+
+
+def test_langgraph_agent_returns_argument_errors_for_model_repair() -> None:
+    model_call_count = 0
+    tool_call_count = 0
+
+    def model_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal model_call_count
+        model_call_count += 1
+        body = json.loads(request.content)
+        if model_call_count == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "decision": {
+                        "tool_call": {
+                            "name": "get_task_status",
+                            "arguments": {},
+                        }
+                    }
+                },
+            )
+        if model_call_count == 2:
+            tool_message = next(
+                item for item in reversed(body["messages"])
+                if item["role"] == "tool"
+            )
+            error = json.loads(tool_message["content"])["data"]["error"]
+            assert error["code"] == "INVALID_ARGUMENT"
+            assert error["model_recoverable"] is True
+            assert error["details"][0]["location"] == ["task_id"]
+            return httpx.Response(
+                200,
+                json={
+                    "decision": {
+                        "tool_call": {
+                            "name": "get_task_status",
+                            "arguments": {"task_id": "task-123"},
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"decision": {"final_answer": "task-123 is FAILED"}},
+        )
+
+    async def get_task_status(arguments: BaseModel) -> dict[str, object]:
+        nonlocal tool_call_count
+        tool_call_count += 1
+        assert isinstance(arguments, GetTaskStatusArguments)
+        return {"task_id": arguments.task_id, "status": "FAILED"}
+
+    agent = LangGraphToolAgent(
+        llm_client=LLMClient(
+            base_url="https://llm.example.test",
+            model="test-model",
+            transport=httpx.MockTransport(model_handler),
+        ),
+        tool_registry=ToolRegistry(
+            [
+                RegisteredTool(
+                    name="get_task_status",
+                    description="Get task status",
+                    arguments_model=GetTaskStatusArguments,
+                    handler=get_task_status,
+                )
+            ]
+        ),
+        max_steps=4,
+    )
+
+    result = run_async(agent.run("Check task-123"))
+
+    assert result.final_answer == "task-123 is FAILED"
+    assert tool_call_count == 1
+    assert [step.tool_result.output.get("ok") for step in result.steps] == [
+        False,
+        None,
+    ]
+
+
+def test_langgraph_agent_retries_retry_safe_tool_once() -> None:
+    model_call_count = 0
+    tool_attempt_count = 0
+
+    def model_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal model_call_count
+        model_call_count += 1
+        if model_call_count == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "decision": {
+                        "tool_call": {
+                            "name": "get_task_status",
+                            "arguments": {"task_id": "task-123"},
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"decision": {"final_answer": "Recovered."}},
+        )
+
+    async def flaky_tool(_arguments: BaseModel) -> dict[str, object]:
+        nonlocal tool_attempt_count
+        tool_attempt_count += 1
+        if tool_attempt_count == 1:
+            raise TimeoutError("temporary timeout")
+        return {"status": "FAILED"}
+
+    agent = LangGraphToolAgent(
+        llm_client=LLMClient(
+            base_url="https://llm.example.test",
+            model="test-model",
+            transport=httpx.MockTransport(model_handler),
+        ),
+        tool_registry=ToolRegistry(
+            [
+                RegisteredTool(
+                    name="get_task_status",
+                    description="Get task status",
+                    arguments_model=GetTaskStatusArguments,
+                    handler=flaky_tool,
+                    retry_safe=True,
+                )
+            ]
+        ),
+    )
+
+    result = run_async(agent.run("Check task-123"))
+
+    assert result.final_answer == "Recovered."
+    assert tool_attempt_count == 2
+    assert result.steps[0].tool_result.output == {"status": "FAILED"}
+
+
+def test_completion_gate_requires_evidence_for_diagnosis() -> None:
+    model_call_count = 0
+
+    def model_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal model_call_count
+        model_call_count += 1
+        body = json.loads(request.content)
+        if model_call_count == 1:
+            return httpx.Response(
+                200,
+                json={"decision": {"final_answer": "The executor failed."}},
+            )
+        if model_call_count == 2:
+            assert any(
+                item["role"] == "system"
+                and "Completion gate rejected" in item["content"]
+                for item in body["messages"]
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "decision": {
+                        "tool_call": {
+                            "name": "get_task_status",
+                            "arguments": {"task_id": "task-123"},
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"decision": {"final_answer": "The task is FAILED."}},
+        )
+
+    async def get_task_status(_arguments: BaseModel) -> dict[str, object]:
+        return {"status": "FAILED"}
+
+    agent = LangGraphToolAgent(
+        llm_client=LLMClient(
+            base_url="https://llm.example.test",
+            model="test-model",
+            transport=httpx.MockTransport(model_handler),
+        ),
+        tool_registry=ToolRegistry(
+            [
+                RegisteredTool(
+                    name="get_task_status",
+                    description="Get task status",
+                    arguments_model=GetTaskStatusArguments,
+                    handler=get_task_status,
+                )
+            ]
+        ),
+        intent_classifier=StaticIntentClassifier(AgentIntent.DIAGNOSE_FAILURE),
+        enforce_evidence_gate=True,
+        max_steps=4,
+    )
+
+    result = run_async(agent.run("Why did task-123 fail?"))
+
+    assert result.final_answer == "The task is FAILED."
+    assert any(event.name == "completion_gate" for event in result.trace)
+    assert result.working_state.completed_actions == ["get_task_status"]
+
+
+def test_completion_gate_allows_explicit_insufficient_evidence_answer() -> None:
+    agent = LangGraphToolAgent(
+        llm_client=LLMClient(
+            base_url="https://llm.example.test",
+            model="test-model",
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(
+                    200,
+                    json={
+                        "decision": {
+                            "final_answer": "证据不足，当前无法确定根因。"
+                        }
+                    },
+                )
+            ),
+        ),
+        tool_registry=ToolRegistry(
+            [
+                RegisteredTool(
+                    name="get_task_status",
+                    description="Get task status",
+                    arguments_model=GetTaskStatusArguments,
+                    handler=lambda _arguments: None,
+                )
+            ]
+        ),
+        intent_classifier=StaticIntentClassifier(AgentIntent.DIAGNOSE_FAILURE),
+        enforce_evidence_gate=True,
+    )
+
+    result = run_async(agent.run("Why did task-123 fail?"))
+
+    assert result.final_answer == "证据不足，当前无法确定根因。"
+    assert not any(event.name == "completion_gate" for event in result.trace)
+
+
+def test_completion_gate_requires_direct_evidence_for_root_cause_claim() -> None:
+    calls = 0
+
+    def model_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            decision = {
+                "tool_call": {
+                    "name": "get_task_status",
+                    "arguments": {"task_id": "task-123"},
+                }
+            }
+        elif calls == 2:
+            decision = {"final_answer": "The root cause is executor failure."}
+        else:
+            decision = {"final_answer": "Insufficient evidence for the root cause."}
+        return httpx.Response(200, json={"decision": decision})
+
+    async def get_status(arguments: BaseModel) -> dict[str, object]:
+        parsed = GetTaskStatusArguments.model_validate(arguments)
+        return {"task_id": parsed.task_id, "status": "FAILED"}
+
+    agent = LangGraphToolAgent(
+        llm_client=LLMClient(
+            base_url="https://llm.example.test",
+            model="test-model",
+            transport=httpx.MockTransport(model_handler),
+        ),
+        tool_registry=ToolRegistry(
+            [
+                RegisteredTool(
+                    name="get_task_status",
+                    description="Get task status",
+                    arguments_model=GetTaskStatusArguments,
+                    handler=get_status,
+                )
+            ]
+        ),
+        intent_classifier=StaticIntentClassifier(AgentIntent.DIAGNOSE_FAILURE),
+        enforce_evidence_gate=True,
+        max_steps=4,
+    )
+
+    result = run_async(agent.run("Why did task-123 fail?"))
+
+    assert result.final_answer == "Insufficient evidence for the root cause."
+    assert any(event.name == "completion_gate" for event in result.trace)
+
+
+def test_repeated_recoverable_error_exhausts_model_recovery_budget() -> None:
+    def model_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "decision": {
+                    "tool_call": {
+                        "name": "get_task_status",
+                        "arguments": {},
+                    }
+                }
+            },
+        )
+
+    async def unused_handler(_arguments: BaseModel) -> dict[str, object]:
+        raise AssertionError("invalid arguments must not reach the handler")
+
+    agent = LangGraphToolAgent(
+        llm_client=LLMClient(
+            base_url="https://llm.example.test",
+            model="test-model",
+            transport=httpx.MockTransport(model_handler),
+        ),
+        tool_registry=ToolRegistry(
+            [
+                RegisteredTool(
+                    name="get_task_status",
+                    description="Get task status",
+                    arguments_model=GetTaskStatusArguments,
+                    handler=unused_handler,
+                )
+            ]
+        ),
+        max_model_recoveries=1,
+        max_steps=4,
+    )
+
+    with pytest.raises(AgentRunFailedError) as raised:
+        run_async(agent.run("Check the task"))
+
+    assert any(
+        event.name == "recovery_budget_exhausted"
+        for event in raised.value.trace
+    )

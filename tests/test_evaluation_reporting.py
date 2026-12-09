@@ -144,6 +144,7 @@ def test_report_uses_strict_pass_rate_as_primary_regression_metric() -> None:
     assert report.pass_rate_on_evaluated == pytest.approx(2 / 3)
     assert report.strict_pass_rate == pytest.approx(0.5)
     assert report.failed_stage_counts == {"answer_correctness": 1}
+    assert report.primary_failure_stage_counts == {"answer_correctness": 1}
     assert report.total_agent_tokens == 3
     assert report.average_agent_tokens == 1.0
     assert report.performance_sample_count == 3

@@ -1,5 +1,7 @@
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import asynccontextmanager
+import asyncio
+import json
 import logging
 import time
 from uuid import UUID
@@ -15,7 +17,7 @@ from fastapi import (
     Response,
     status,
 )
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.sdk.trace import TracerProvider
@@ -661,6 +663,61 @@ def create_app(
     ) -> AgentRun:
         require_run_owner(run_id, actor, run_service)
         return run_service.get(run_id)
+
+    @app.get("/runs/{run_id}/events")
+    async def stream_agent_run_events(
+        run_id: UUID,
+        actor: AuthenticatedActor = Depends(get_authenticated_actor),
+        run_service: AgentRunService = Depends(get_agent_run_service),
+    ) -> StreamingResponse:
+        """Stream durable task state changes for a Run using SSE.
+
+        The database remains the source of truth. Polling here keeps the
+        endpoint safe across API replicas and avoids coupling the worker to a
+        browser connection.
+        """
+        require_run_owner(run_id, actor, run_service)
+
+        async def events() -> AsyncGenerator[str, None]:
+            emitted = 0
+            for _ in range(240):
+                task = run_service.get_task(run_id)
+                task_events = run_service.list_events(run_id)
+                for event in task_events[emitted:]:
+                    yield "data: " + json.dumps(
+                        {
+                            "type": "status",
+                            "event": event.model_dump(mode="json"),
+                        },
+                        ensure_ascii=False,
+                    ) + "\n\n"
+                emitted = len(task_events)
+                if task.status in {
+                    TaskStatus.SUCCESS,
+                    TaskStatus.FAILED,
+                    TaskStatus.TIMEOUT,
+                    TaskStatus.CANCELLED,
+                }:
+                    result = run_service._task_service.get_result(run_id)
+                    yield "data: " + json.dumps(
+                        {
+                            "type": "completed",
+                            "status": task.status.value,
+                            "answer": (
+                                result.final_answer if result is not None else None
+                            ),
+                        },
+                        ensure_ascii=False,
+                    ) + "\n\n"
+                    return
+                yield ": keep-alive\n\n"
+                await asyncio.sleep(0.5)
+
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.get("/runs", response_model=AgentRunPage)
     def list_agent_runs(

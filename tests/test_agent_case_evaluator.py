@@ -102,6 +102,13 @@ def test_case_still_runs_judge_after_deterministic_failures() -> None:
         EvaluationStage.EVIDENCE,
         EvaluationStage.TRAJECTORY,
     ]
+    assert result.failure_attribution is not None
+    assert (
+        result.failure_attribution.primary_stage
+        is EvaluationStage.TOOL_SELECTION
+    )
+    assert result.failure_attribution.failures[0].primary is True
+    assert "missing tools" in result.failure_attribution.failures[0].reason
 
 
 def test_wrong_intent_fails_case_while_other_layers_still_pass() -> None:

@@ -1,4 +1,9 @@
 from datetime import datetime
+from typing import Protocol
+from collections.abc import Awaitable
+from typing import Any
+
+from app.clients.http_client import ExternalJsonClient
 from enum import StrEnum
 
 from pydantic import BaseModel, Field
@@ -57,6 +62,52 @@ class SyntheticRetryResult(BaseModel):
     task_id: str = Field(min_length=1)
     retry_number: int = Field(ge=1)
     status: str = "QUEUED"
+
+
+class IncidentProvider(Protocol):
+    """Operational data contract consumed by diagnostic tools.
+
+    Keeping this contract separate from the Agent means the same tools can
+    run against a fixture catalog in tests or a real task platform in
+    production.
+    """
+
+    def get(self, task_id: str) -> Any | Awaitable[Any]: ...
+
+    def retry(self, task_id: str, operation_id: str) -> Any | Awaitable[Any]: ...
+
+
+class HttpOperationalDataProvider:
+    """Adapter for the production task/log/metrics platform.
+
+    The upstream service returns the same evidence envelope as
+    ``SyntheticIncident``. This keeps the Agent tools stable while allowing
+    the data source to be replaced without changing the graph.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        api_key: str = "",
+        timeout_seconds: float = 5.0,
+    ) -> None:
+        self._client = ExternalJsonClient(
+            base_url=base_url,
+            timeout_seconds=timeout_seconds,
+            headers={"Authorization": f"Bearer {api_key}"} if api_key else None,
+        )
+
+    async def get(self, task_id: str) -> SyntheticIncident:
+        data = await self._client.get_json_object(f"/v1/tasks/{task_id}/evidence")
+        return SyntheticIncident.model_validate(data)
+
+    async def retry(self, task_id: str, operation_id: str) -> SyntheticRetryResult:
+        data = await self._client.post_json_object(
+            f"/v1/tasks/{task_id}/retry",
+            {"operation_id": operation_id},
+        )
+        return SyntheticRetryResult.model_validate(data)
 
 
 class SyntheticIncidentCatalog:

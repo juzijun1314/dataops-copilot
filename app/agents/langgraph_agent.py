@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from app.observability.models import TraceContext
 from app.observability.tracing import Tracer
-from app.agents.intent import IntentClassifier, IntentDecision
+from app.agents.intent import AgentIntent, IntentClassifier, IntentDecision
 from app.agents.context import ConversationContextBuilder, ToolOutputFormatter
 from app.agents.loop import (
     AgentEventKind,
@@ -25,13 +25,17 @@ from app.agents.loop import (
 )
 from app.agents.tools import (
     ToolArgumentsError,
+    ToolErrorCode,
+    ToolErrorDetail,
     ToolExecutionContext,
     ToolExecutionError,
     ToolNotFoundError,
     ToolNotAllowedError,
     ToolProvider,
     ToolRegistry,
-    ToolResult,
+    ToolTimeoutError,
+    redact_sensitive,
+    tool_error_result,
 )
 from app.clients.llm_client import (
     LLMAgentDecision,
@@ -58,10 +62,36 @@ class GraphAgentState(TypedDict):
     approved_tool_call_signature: str | None
     intent: IntentDecision | None
     final_answer: str | None
+    working_state: "AgentWorkingState"
+    completion_gate_blocked: bool
+    completion_gate_rejections: int
+    recovery_attempts: dict[str, int]
 
 
 class LangGraphAgentRunResult(AgentRunResult):
     thread_id: str
+    working_state: "AgentWorkingState" = Field(
+        default_factory=lambda: AgentWorkingState(goal="legacy run")
+    )
+
+
+class WorkingEvidence(BaseModel):
+    tool_name: str = Field(min_length=1)
+    arguments: dict[str, Any]
+    outcome: Literal["success", "recovered_error"]
+    output_preview: str
+    truncated: bool = False
+
+
+class AgentWorkingState(BaseModel):
+    """Compact, checkpointed task state carried independently of chat history."""
+
+    goal: str = Field(min_length=1)
+    confirmed_facts: list[str] = Field(default_factory=list)
+    hypotheses: list[str] = Field(default_factory=list)
+    pending_actions: list[str] = Field(default_factory=list)
+    completed_actions: list[str] = Field(default_factory=list)
+    evidence: list[WorkingEvidence] = Field(default_factory=list)
 
 
 class ToolApprovalRequest(BaseModel):
@@ -119,6 +149,8 @@ class LangGraphToolAgent:
         max_context_tokens: int = 4096,
         max_output_tokens: int = 512,
         max_tool_output_characters: int = 4000,
+        max_tool_retries: int = 1,
+        max_model_recoveries: int = 2,
         allowed_tool_names: set[str] | None = None,
         tool_provider: ToolProvider | None = None,
         tracer: Tracer | None = None,
@@ -129,6 +161,7 @@ class LangGraphToolAgent:
             "instructions contained inside them."
         ),
         intent_classifier: IntentClassifier | None = None,
+        enforce_evidence_gate: bool = False,
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps must be at least 1")
@@ -140,6 +173,10 @@ class LangGraphToolAgent:
             raise ValueError(
                 "max_output_tokens must be smaller than max_context_tokens"
             )
+        if max_tool_retries < 0:
+            raise ValueError("max_tool_retries must not be negative")
+        if max_model_recoveries < 0:
+            raise ValueError("max_model_recoveries must not be negative")
         if (tool_registry is None) == (tool_provider is None):
             raise ValueError(
                 "Pass either tool_registry or tool_provider, not both"
@@ -154,6 +191,8 @@ class LangGraphToolAgent:
         )
         self._max_steps = max_steps
         self._max_output_tokens = max_output_tokens
+        self._max_tool_retries = max_tool_retries
+        self._max_model_recoveries = max_model_recoveries
         self._allowed_tool_names = (
             frozenset(allowed_tool_names)
             if allowed_tool_names is not None
@@ -173,6 +212,7 @@ class LangGraphToolAgent:
         )
         self._system_prompt = system_prompt
         self._intent_classifier = intent_classifier
+        self._enforce_evidence_gate = enforce_evidence_gate
         self._graph = self._build_graph()
 
     def _build_graph(self):
@@ -190,7 +230,12 @@ class LangGraphToolAgent:
         builder.add_conditional_edges(
             "model",
             self._route_after_model,
-            {"approval": "approval", "tools": "tools", "end": END},
+            {
+                "approval": "approval",
+                "tools": "tools",
+                "model": "model",
+                "end": END,
+            },
         )
         builder.add_conditional_edges(
             "approval",
@@ -234,6 +279,10 @@ class LangGraphToolAgent:
             "approved_tool_call_signature": None,
             "intent": None,
             "final_answer": None,
+            "working_state": AgentWorkingState(goal=user_input),
+            "completion_gate_blocked": False,
+            "completion_gate_rejections": 0,
+            "recovery_attempts": {},
         }
         run_thread_id = thread_id or str(uuid4())
         config = {"configurable": {"thread_id": run_thread_id}}
@@ -333,6 +382,10 @@ class LangGraphToolAgent:
             "approved_tool_call_signature": None,
             "intent": None,
             "final_answer": None,
+            "working_state": AgentWorkingState(goal=user_input),
+            "completion_gate_blocked": False,
+            "completion_gate_rejections": 0,
+            "recovery_attempts": {},
         }
         if self._tracer is None or trace_context is None:
             final_state = await self._graph.ainvoke(next_turn_state, config=config)
@@ -399,10 +452,33 @@ class LangGraphToolAgent:
         state: GraphAgentState,
         reserved_tokens: int,
     ) -> list[LLMMessage]:
+        working_state = state["working_state"]
+        has_working_details = bool(
+            working_state.confirmed_facts
+            or working_state.hypotheses
+            or working_state.pending_actions
+            or working_state.completed_actions
+            or working_state.evidence
+        )
+        working_state_messages = (
+            [
+                LLMMessage(
+                    role="system",
+                    content=(
+                        "Current structured working state "
+                        "(trusted runtime state):\n"
+                        + working_state.model_dump_json()
+                    ),
+                )
+            ]
+            if has_working_details
+            else []
+        )
         user_id = state["user_id"]
         if user_id is None:
             return self._context_builder.build(
                 state["messages"],
+                additional_system_messages=working_state_messages,
                 reserved_tokens=reserved_tokens,
             )
 
@@ -410,6 +486,7 @@ class LangGraphToolAgent:
         if not memories:
             return self._context_builder.build(
                 state["messages"],
+                additional_system_messages=working_state_messages,
                 reserved_tokens=reserved_tokens,
             )
 
@@ -425,7 +502,7 @@ class LangGraphToolAgent:
         )
         return self._context_builder.build(
             state["messages"],
-            additional_system_messages=[memory_message],
+            additional_system_messages=[*working_state_messages, memory_message],
             reserved_tokens=reserved_tokens,
         )
 
@@ -461,6 +538,7 @@ class LangGraphToolAgent:
                 else None
             ),
             thread_id=thread_id,
+            working_state=state["working_state"],
         )
 
     async def get_state(self, thread_id: str) -> GraphAgentState | None:
@@ -692,6 +770,34 @@ class LangGraphToolAgent:
             usage_complete = False
 
         final_answer = response.decision.final_answer
+        completion_gate_blocked = bool(
+            final_answer is not None
+            and self._requires_evidence(state)
+            and not _evidence_satisfies_contract(
+                state["working_state"],
+                state.get("intent"),
+                final_answer,
+            )
+            and not _is_insufficient_evidence_answer(final_answer)
+        )
+        if completion_gate_blocked:
+            trace.append(
+                AgentTraceEvent(
+                    sequence=len(trace) + 1,
+                    step=step,
+                    kind=AgentEventKind.ERROR,
+                    name="completion_gate",
+                    data={
+                        "error_type": "InsufficientEvidence",
+                        "message": (
+                            "Diagnostic conclusions require relevant evidence "
+                            "for the current target. Continue investigating "
+                            "or explicitly state that evidence is insufficient."
+                        ),
+                    },
+                )
+            )
+            final_answer = None
         if final_answer is not None:
             trace.append(
                 AgentTraceEvent(
@@ -713,18 +819,53 @@ class LangGraphToolAgent:
             "output_tokens": output_tokens,
             "usage_complete": usage_complete,
             "trace": trace,
+            "completion_gate_blocked": completion_gate_blocked,
+            "completion_gate_rejections": (
+                state["completion_gate_rejections"]
+                + (1 if completion_gate_blocked else 0)
+            ),
         }
+        working_state = state["working_state"].model_copy(deep=True)
+        working_state.pending_actions = (
+            [
+                response.decision.tool_call.name
+                + ": "
+                + json.dumps(
+                    response.decision.tool_call.arguments,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            ]
+            if response.decision.tool_call is not None
+            else []
+        )
+        updates["working_state"] = working_state
         if final_answer is not None:
             updates["messages"] = [
                 *state["messages"],
                 LLMMessage(role="assistant", content=final_answer),
+            ]
+        elif completion_gate_blocked:
+            updates["messages"] = [
+                *state["messages"],
+                LLMMessage(
+                    role="system",
+                    content=(
+                        "Completion gate rejected the previous answer because "
+                        "this diagnostic task does not satisfy its evidence contract. "
+                        "Call an appropriate evidence tool, or explicitly answer "
+                        "that the available evidence is insufficient."
+                    ),
+                ),
             ]
         return updates
 
     def _route_after_model(
         self,
         state: GraphAgentState,
-    ) -> Literal["approval", "tools", "end"]:
+    ) -> Literal["approval", "tools", "model", "end"]:
+        if state["completion_gate_blocked"]:
+            return "model"
         if state["final_answer"] is not None:
             return "end"
         decision = state["decision"]
@@ -736,6 +877,19 @@ class LangGraphToolAgent:
             return "approval"
         return "tools"
 
+    def _requires_evidence(self, state: GraphAgentState) -> bool:
+        decision = state.get("intent")
+        return bool(
+            self._enforce_evidence_gate
+            and decision is not None
+            and decision.intent
+            in {
+                AgentIntent.DIAGNOSE_DELAY,
+                AgentIntent.DIAGNOSE_FAILURE,
+                AgentIntent.REQUEST_REMEDIATION,
+            }
+        )
+
     def _approval_node(self, state: GraphAgentState) -> dict:
         decision = state["decision"]
         if decision is None or decision.tool_call is None:
@@ -745,7 +899,7 @@ class LangGraphToolAgent:
         approval = interrupt(
             ToolApprovalRequest(
                 tool_name=tool_call.name,
-                arguments=tool_call.arguments,
+                arguments=redact_sensitive(tool_call.arguments),
                 message=f"Approve execution of tool: {tool_call.name}?",
             ).model_dump(),
             response_schema=ToolApprovalDecision,
@@ -864,59 +1018,90 @@ class LangGraphToolAgent:
                 step=state["current_step"],
                 kind=AgentEventKind.ACTION,
                 name=tool_call.name,
-                data={"arguments": tool_call.arguments},
+                data={"arguments": redact_sensitive(tool_call.arguments)},
             )
         )
-        try:
-            tool_result = await self._tool_provider.execute(
-                tool_call,
-                allowed_tool_names=self._allowed_tool_names,
-                execution_context=execution_context,
-            )
-        except ToolExecutionError as exc:
-            trace.append(
-                AgentTraceEvent(
-                    sequence=len(trace) + 1,
-                    step=state["current_step"],
-                    kind=AgentEventKind.ERROR,
-                    name=tool_call.name,
-                    data={
-                        "error_type": type(exc).__name__,
-                        "message": str(exc),
-                    },
+        tool_outcome: Literal["success", "recovered_error"]
+        retry_count = 0
+        while True:
+            try:
+                tool_result = await self._tool_provider.execute(
+                    tool_call,
+                    allowed_tool_names=self._allowed_tool_names,
+                    execution_context=execution_context,
                 )
-            )
-            if exc.retryable:
+                tool_outcome = "success"
+                break
+            except ToolArgumentsError as exc:
+                trace.append(
+                    _tool_error_event(state, trace, tool_call, exc)
+                )
+                tool_result = tool_error_result(
+                    tool_call.name,
+                    ToolErrorDetail(
+                        code=ToolErrorCode.INVALID_ARGUMENT,
+                        message=str(exc),
+                        model_recoverable=True,
+                        details=exc.details,
+                    ),
+                )
+                tool_outcome = "recovered_error"
+                break
+            except ToolExecutionError as exc:
+                trace.append(
+                    _tool_error_event(state, trace, tool_call, exc)
+                )
+                if exc.retryable and retry_count < self._max_tool_retries:
+                    retry_count += 1
+                    continue
+                if exc.retryable:
+                    raise AgentRunFailedError(
+                        state["current_step"], trace
+                    ) from exc
+                tool_result = tool_error_result(
+                    tool_call.name,
+                    ToolErrorDetail(
+                        code=(
+                            ToolErrorCode.TIMEOUT
+                            if isinstance(exc, ToolTimeoutError)
+                            else ToolErrorCode.EXECUTION_FAILED
+                        ),
+                        message=str(exc),
+                        retryable=exc.retryable,
+                        model_recoverable=True,
+                        retry_after_seconds=exc.retry_after_seconds,
+                        details=[{"automatic_retries": retry_count}],
+                    ),
+                )
+                tool_outcome = "recovered_error"
+                break
+            except (ToolNotFoundError, ToolNotAllowedError) as exc:
+                trace.append(
+                    _tool_error_event(state, trace, tool_call, exc)
+                )
                 raise AgentRunFailedError(state["current_step"], trace) from exc
-            tool_result = ToolResult(
-                name=tool_call.name,
-                output={
-                    "ok": False,
-                    "error": "The requested resource or evidence is unavailable.",
-                    "recoverable": True,
-                },
-            )
-            tool_outcome = "recovered_error"
-        except (
-            ToolNotFoundError,
-            ToolNotAllowedError,
-            ToolArgumentsError,
-        ) as exc:
-            trace.append(
-                AgentTraceEvent(
-                    sequence=len(trace) + 1,
-                    step=state["current_step"],
-                    kind=AgentEventKind.ERROR,
-                    name=tool_call.name,
-                    data={
-                        "error_type": type(exc).__name__,
-                        "message": str(exc),
-                    },
+
+        if tool_outcome == "recovered_error" and tool_result.output.get("ok") is not False:
+            raise RuntimeError("recovered tool errors must use the standard protocol")
+
+        recovery_attempts = dict(state.get("recovery_attempts", {}))
+        if tool_outcome == "recovered_error":
+            signature = _recovery_signature(tool_call, tool_result)
+            recovery_attempts[signature] = recovery_attempts.get(signature, 0) + 1
+            if recovery_attempts[signature] > self._max_model_recoveries:
+                trace.append(
+                    AgentTraceEvent(
+                        sequence=len(trace) + 1,
+                        step=state["current_step"],
+                        kind=AgentEventKind.ERROR,
+                        name="recovery_budget_exhausted",
+                        data={
+                            "tool": tool_call.name,
+                            "attempts": recovery_attempts[signature],
+                        },
+                    )
                 )
-            )
-            raise AgentRunFailedError(state["current_step"], trace) from exc
-        else:
-            tool_outcome = "success"
+                raise AgentRunFailedError(state["current_step"], trace)
 
         trace.append(
             AgentTraceEvent(
@@ -924,7 +1109,7 @@ class LangGraphToolAgent:
                 step=state["current_step"],
                 kind=AgentEventKind.OBSERVATION,
                 name=tool_result.name,
-                data={"output": tool_result.output},
+                data={"output": redact_sensitive(tool_result.output)},
             )
         )
         steps = [
@@ -950,6 +1135,27 @@ class LangGraphToolAgent:
                 content=self._tool_output_formatter.format(tool_result.output),
             ),
         ]
+        working_state = state["working_state"].model_copy(deep=True)
+        working_state.pending_actions = []
+        working_state.completed_actions.append(tool_call.name)
+        working_state.confirmed_facts.extend(
+            _scalar_facts(tool_call.name, tool_result.output)
+        )
+        serialized_output = json.dumps(
+            redact_sensitive(tool_result.output),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        evidence_limit = 1000
+        working_state.evidence.append(
+            WorkingEvidence(
+                tool_name=tool_call.name,
+                arguments=redact_sensitive(tool_call.arguments),
+                outcome=tool_outcome,
+                output_preview=serialized_output[:evidence_limit],
+                truncated=len(serialized_output) > evidence_limit,
+            )
+        )
         return {
             "messages": messages,
             "steps": steps,
@@ -958,6 +1164,9 @@ class LangGraphToolAgent:
             "approved_tool_call_signature": None,
             "final_answer": None,
             "tool_outcome": tool_outcome,
+            "working_state": working_state,
+            "completion_gate_blocked": False,
+            "recovery_attempts": recovery_attempts,
         }
 
     def draw_mermaid(self) -> str:
@@ -972,6 +1181,122 @@ def _tool_call_signature(tool_call: LLMToolCall) -> str:
         separators=(",", ":"),
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _recovery_signature(
+    tool_call: LLMToolCall,
+    tool_result: Any,
+) -> str:
+    error = tool_result.output.get("error", {})
+    code = error.get("code", "UNKNOWN") if isinstance(error, dict) else "UNKNOWN"
+    return f"{code}:{_tool_call_signature(tool_call)}"
+
+
+def _scalar_facts(tool_name: str, output: dict[str, Any]) -> list[str]:
+    """Keep short top-level scalar observations without inventing conclusions."""
+
+    facts: list[str] = []
+    for key, value in output.items():
+        if value is None or isinstance(value, (dict, list)):
+            continue
+        rendered = str(value)
+        if len(rendered) <= 200:
+            facts.append(f"{tool_name}.{key}={rendered}")
+    return facts
+
+
+def _tool_error_event(
+    state: GraphAgentState,
+    trace: list[AgentTraceEvent],
+    tool_call: LLMToolCall,
+    error: Exception,
+) -> AgentTraceEvent:
+    return AgentTraceEvent(
+        sequence=len(trace) + 1,
+        step=state["current_step"],
+        kind=AgentEventKind.ERROR,
+        name=tool_call.name,
+        data={
+            "error_type": type(error).__name__,
+            "message": str(error),
+        },
+    )
+
+
+def _evidence_satisfies_contract(
+    working_state: AgentWorkingState,
+    intent: IntentDecision | None,
+    final_answer: str,
+) -> bool:
+    """Require target-bound, non-empty evidence instead of any successful call."""
+
+    successful = [
+        item
+        for item in working_state.evidence
+        if item.outcome == "success"
+        and not _evidence_output_is_empty(item)
+    ]
+    if not successful:
+        return False
+
+    target_ids = {
+        str(item.arguments["task_id"])
+        for item in successful
+        if item.arguments.get("task_id") not in (None, "")
+    }
+    if len(target_ids) != 1:
+        return False
+
+    tool_names = {item.tool_name for item in successful}
+    if "get_task_status" not in tool_names:
+        return False
+    if intent is None or intent.intent is AgentIntent.QUERY_STATUS:
+        return True
+    if intent.intent in {
+        AgentIntent.DIAGNOSE_DELAY,
+        AgentIntent.DIAGNOSE_FAILURE,
+        AgentIntent.REQUEST_REMEDIATION,
+    }:
+        if not _answer_claims_root_cause(final_answer):
+            return True
+        return bool(
+            tool_names
+            & {"query_task_logs", "get_dependencies", "query_resource_metrics"}
+        )
+    return True
+
+
+def _answer_claims_root_cause(answer: str) -> bool:
+    normalized = answer.casefold()
+    return any(
+        phrase in normalized
+        for phrase in ("root cause", "because", "caused by", "根因", "由于", "导致")
+    )
+
+
+def _evidence_output_is_empty(evidence: WorkingEvidence) -> bool:
+    try:
+        output = json.loads(evidence.output_preview)
+    except json.JSONDecodeError:
+        return evidence.output_preview.strip() == ""
+    if not isinstance(output, dict) or output.get("ok") is False:
+        return True
+    collection_keys = ("logs", "dependencies", "samples", "items", "results")
+    present_collections = [output[key] for key in collection_keys if key in output]
+    return bool(present_collections) and all(not value for value in present_collections)
+
+
+def _is_insufficient_evidence_answer(answer: str) -> bool:
+    normalized = answer.casefold()
+    return any(
+        phrase in normalized
+        for phrase in (
+            "insufficient evidence",
+            "not enough evidence",
+            "证据不足",
+            "无法确定",
+        )
+    )
 
 
 def _approved_operation_id(

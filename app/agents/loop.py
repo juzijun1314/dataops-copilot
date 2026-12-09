@@ -12,6 +12,7 @@ from app.agents.tools import (
     ToolNotFoundError,
     ToolRegistry,
     ToolResult,
+    redact_sensitive,
 )
 from app.clients.llm_client import (
     LLMClient,
@@ -152,7 +153,7 @@ class MinimalToolAgent:
                     step=step_number,
                     kind=AgentEventKind.ACTION,
                     name=tool_call.name,
-                    data={"arguments": tool_call.arguments},
+                    data={"arguments": redact_sensitive(tool_call.arguments)},
                 )
             )
             try:
@@ -181,7 +182,7 @@ class MinimalToolAgent:
                     step=step_number,
                     kind=AgentEventKind.OBSERVATION,
                     name=tool_result.name,
-                    data={"output": tool_result.output},
+                    data={"output": redact_sensitive(tool_result.output)},
                 )
             )
             steps.append(
