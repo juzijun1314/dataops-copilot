@@ -1,10 +1,11 @@
 from datetime import timedelta
-import inspect
+from collections.abc import Awaitable
+from typing import TypeVar
 
 from pydantic import BaseModel, Field
 
 from app.agents.tools import RegisteredTool, ToolExecutionContext
-from app.diagnostics.incidents import IncidentProvider
+from app.diagnostics.incidents import IncidentProvider, SyntheticIncident
 from app.security.authorization import AuthorizationService
 from app.security.audit import (
     ToolAuditRecord,
@@ -41,7 +42,7 @@ def make_diagnostic_tools(
     provider: IncidentProvider,
     resource_authorization: AuthorizationService | None = None,
 ) -> list[RegisteredTool]:
-    async def load(task_id: str, context: ToolExecutionContext) -> object:
+    async def load(task_id: str, context: ToolExecutionContext) -> SyntheticIncident:
         if resource_authorization is not None and context.user_id is not None:
             allowed = await resource_authorization.is_allowed(
                 context.user_id,
@@ -212,8 +213,11 @@ def make_retry_task_tool(
     )
 
 
-async def _maybe_await(value):
-    if inspect.isawaitable(value):
+Result = TypeVar("Result")
+
+
+async def _maybe_await(value: Result | Awaitable[Result]) -> Result:
+    if isinstance(value, Awaitable):
         return await value
     return value
 

@@ -1,7 +1,6 @@
 from datetime import datetime
 from typing import Protocol
 from collections.abc import Awaitable
-from typing import Any
 
 from app.clients.http_client import ExternalJsonClient
 from enum import StrEnum
@@ -72,9 +71,9 @@ class IncidentProvider(Protocol):
     production.
     """
 
-    def get(self, task_id: str) -> Any | Awaitable[Any]: ...
+    def get(self, task_id: str) -> SyntheticIncident | Awaitable[SyntheticIncident]: ...
 
-    def retry(self, task_id: str, operation_id: str) -> Any | Awaitable[Any]: ...
+    def retry(self, task_id: str, operation_id: str) -> SyntheticRetryResult | Awaitable[SyntheticRetryResult]: ...
 
 
 class HttpOperationalDataProvider:

@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: paradedb/paradedb:0.26.6-pg16@sha256:c0f24b2e8d0bbb989006992b30956d904b2e121e5060452fb8da46e6fc79c5b4
         env:
           POSTGRES_DB: dataops_copilot
           POSTGRES_USER: dataops
