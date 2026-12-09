@@ -23,7 +23,6 @@ jobs:
           --health-retries 10
 
     env:
-      DATABASE_URL: postgresql+psycopg://dataops:dataops@localhost:5432/dataops_copilot
       TEST_POSTGRES_URL: postgresql+psycopg://dataops:dataops@localhost:5432/dataops_copilot
       LANGGRAPH_STRICT_MSGPACK: "true"
 
@@ -36,6 +35,8 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -e '.[dev]'
       - name: Apply database migrations
+        env:
+          DATABASE_URL: postgresql+psycopg://dataops:dataops@localhost:5432/dataops_copilot
         run: alembic upgrade head
       - name: Lint
         run: ruff check app tests alembic scripts
